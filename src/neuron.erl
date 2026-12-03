@@ -113,8 +113,8 @@ handle_cast({set_b, B}, State) ->
 handle_cast(_Request, State) ->
     {noreply, State}.
 
-handle_broadcast(FromPid, {sync_p, TheirBp, TheirPijs}, State) ->
-    %% 邻居同步：把对方边际 pi 存为本地 pj；并对 pij/pji 取平均
+handle_broadcast(FromPid, {sync_p, TheirBp, TheirPijs, TheirWjs}, State) ->
+    %% 邻居同步：把对方边际 pi 存为本地 pj；并对 pij/pji、Wij/Wji 取平均
     PM2 = (State#state.pm)#{FromPid => TheirBp},
     P = State#state.p,
     P2 = case maps:get(self(), TheirPijs, undefined) of
@@ -123,7 +123,14 @@ handle_broadcast(FromPid, {sync_p, TheirBp, TheirPijs}, State) ->
             OurPij = maps:get(FromPid, P, TheirPij),
             P#{FromPid => (OurPij + TheirPij) / 2.0}      %% pij 与 pji 平均
     end,
-    {noreply, State#state{pm = PM2, p = P2}};
+    W = State#state.w,
+    W2 = case maps:get(self(), TheirWjs, undefined) of
+        undefined -> W;                                   %% 非本边，忽略
+        TheirWij ->
+            OurWij = maps:get(FromPid, W, TheirWij),
+            W#{FromPid => (OurWij + TheirWij) / 2.0}      %% Wij 与 Wji 平均（对称耦合）
+    end,
+    {noreply, State#state{pm = PM2, p = P2, w = W2}};
 handle_broadcast(FromPid, Data, State) ->
     {noreply, State#state{sj = (State#state.sj)#{FromPid => Data}}}.
 
@@ -208,7 +215,7 @@ handle_info(tick, State) ->
                         NP = OldP * (1.0 + (1.0 - OldP) * DeltaWij + BiasTerm),
                         {Wacc#{Pid => NW}, Pacc#{Pid => NP}}
                     end, {W, P}, C2),
-                    ok = gen_node:broadcast(self(), {sync_p, NewBp, P2}),
+                    ok = gen_node:broadcast(self(), {sync_p, NewBp, P2, W2}),
                     erlang:send_after(State#state.interval, self(), tick),
                     {noreply, State#state{s = NewS, sj = Sj, w = W2, p = P2, pm = PM,
                                           c = #{}, sample_count = 0,
