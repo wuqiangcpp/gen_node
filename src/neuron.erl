@@ -5,23 +5,28 @@
          handle_broadcast/3, handle_gossip/3, handle_ask/3,
          handle_info/2, terminate/2]).
 -export([set_s/2, set_w/3, get_state/1, get_s/1, set_beta/2, set_beta_gossip/2,
-           clamp/2, unclamp/1, set_update_weights_gossip/2, set_update_weights/2, set_p/3]).
+            clamp/2, unclamp/1, set_update_weights_gossip/2, set_update_weights/2, set_p/3,
+            set_b/2, get_b/1, set_b_gossip/2]).
 -export([debug/1]).
 
 -record(state, {
-    s = 0 :: 0 | 1,
-    w = #{} :: #{pid() => float()},
-    sj = #{} :: #{pid() => 0 | 1},
-    c = #{} :: #{pid() => non_neg_integer()},
-    p = #{} :: #{pid() => float()},
-    sample_count = 0 :: non_neg_integer(),
-    max_samples :: pos_integer(),
-    r :: float(),
-    interval :: pos_integer(),
-    beta = 1.0 :: float(),
-    update_weights = true :: boolean(),
-    init_w = undefined :: float() | undefined,
-    clamp = undefined :: undefined | 0 | 1
+    s = 0 :: 0 | 1,                        %% S: current state (0 or 1)
+    clamp = undefined :: undefined | 0 | 1,%% external clamp force
+    sj = #{} :: #{pid() => 0 | 1},         %% Sj: neighbor states
+    w = #{} :: #{pid() => float()},        %% Wj: weights
+    c = #{} :: #{pid() => non_neg_integer()}, %% Cj: co-occurrence counter (S=1 & Sj=1)
+    p = #{} :: #{pid() => float()},        %% Pj: co-occurrence probability
+    pm = #{} :: #{pid() => float()},       %% pj: neighbor marginal probability (updated ONLY from sync broadcast, never computed locally)
+    max_samples :: pos_integer(),          %% batch size before weight update
+    sample_count = 0 :: non_neg_integer(), %% samples collected in current batch
+    r :: float(),                           %% learning rate
+    init_w = undefined :: float() | undefined, %% default weight for new neighbors
+    beta = 1.0 :: float(),                 %% β = 1/T: inverse temperature (higher = more deterministic)
+    b = 0.0 :: float(),                    %% b: bias, added to energy E = ΣSj·Wj + b
+    bp = 0.0 :: float(),                   %% bp: running average of S (for bias learning)
+    sc = 0 :: non_neg_integer(),           %% sc: S=1 counter in current batch (for bias learning)
+    update_weights = true :: boolean(),    %% enable/disable weight + bias learning
+    interval :: pos_integer()              %% tick interval (ms)
 }).
 
 set_s(Pid, V) when V =:= 0; V =:= 1 ->
@@ -55,23 +60,33 @@ set_update_weights(Pid, Bool) ->
 set_p(Pid, Peer, Pj) ->
     gen_node:cast(Pid, {set_p, Peer, Pj}).
 
+set_b(Pid, B) ->
+    gen_node:cast(Pid, {set_b, B}).
+get_b(Pid) ->
+    gen_node:call(Pid, get_b).
+set_b_gossip(Pid, B) ->
+    gen_node:gossip(Pid, {set_b, B}).
+
 init(Args) ->
     MaxSamples = proplists:get_value(max_samples, Args, 100),
     R = proplists:get_value(r, Args, 0.01),
     Interval = proplists:get_value(interval, Args, 1000),
     Beta = proplists:get_value(beta, Args, 1.0),
+    B = proplists:get_value(b, Args, 0.0),
     UpdateWeights = proplists:get_value(update_weights, Args, true),
     InitW = proplists:get_value(init_w, Args, undefined),
     InitialS = rand:uniform(2) - 1,
     erlang:send_after(Interval, self(), tick),
     {ok, #state{s = InitialS, max_samples = MaxSamples, r = R,
-                interval = Interval, beta = Beta,
+                interval = Interval, beta = Beta, b = B,
                 update_weights = UpdateWeights, init_w = InitW}}.
 
 handle_call(get_s, _From, State) ->
     {reply, {ok, State#state.s}, State};
+handle_call(get_b, _From, State) ->
+    {reply, State#state.b, State};
 handle_call(get_state, _From, State) ->
-    {reply, {State#state.s, State#state.w, State#state.p}, State};
+    {reply, {State#state.s, State#state.w, State#state.p, State#state.b}, State};
 handle_call({get_w, Pid}, _From, State) ->
     {reply, maps:get(Pid, State#state.w, 0.0), State};
 handle_call(debug,_From,State)->
@@ -93,14 +108,29 @@ handle_cast({clamp, V}, State) ->
     {noreply, State#state{clamp = V}};
 handle_cast(unclamp, State) ->
     {noreply, State#state{clamp = undefined}};
+handle_cast({set_b, B}, State) ->
+    {noreply, State#state{b = B}};
 handle_cast(_Request, State) ->
     {noreply, State}.
 
+handle_broadcast(FromPid, {sync_p, TheirBp, TheirPijs}, State) ->
+    %% 邻居同步：把对方边际 pi 存为本地 pj；并对 pij/pji 取平均
+    PM2 = (State#state.pm)#{FromPid => TheirBp},
+    P = State#state.p,
+    P2 = case maps:get(self(), TheirPijs, undefined) of
+        undefined -> P;                                   %% 非本边，忽略
+        TheirPij ->
+            OurPij = maps:get(FromPid, P, TheirPij),
+            P#{FromPid => (OurPij + TheirPij) / 2.0}      %% pij 与 pji 平均
+    end,
+    {noreply, State#state{pm = PM2, p = P2}};
 handle_broadcast(FromPid, Data, State) ->
     {noreply, State#state{sj = (State#state.sj)#{FromPid => Data}}}.
 
 handle_gossip(_FromPid, {set_beta, Beta}, State) ->
     {noreply, State#state{beta = Beta}};
+handle_gossip(_FromPid, {set_b, B}, State) ->
+    {noreply, State#state{b = B}};
 handle_gossip(_FromPid, {set_update_weights, Bool}, State) ->
     {noreply, State#state{update_weights = Bool}};
 handle_gossip(_FromPid, _Data, State) ->
@@ -131,7 +161,8 @@ handle_info(tick, State) ->
     W = maps:filter(Keep, W1),
     P = maps:filter(Keep, P1),
     C = maps:filter(Keep, C1),
-    E = lists:sum([maps:get(Pid, Sj, 0) * maps:get(Pid, W, 0.0) || Pid <- Peers]),
+    PM = maps:filter(Keep, State#state.pm),
+    E = lists:sum([maps:get(Pid, Sj, 0) * maps:get(Pid, W, 0.0) || Pid <- Peers]) + State#state.b,
     Prob = 1.0 / (1.0 + math:exp(-State#state.beta * E)),
     NewS0 = case rand:uniform() < Prob of true -> 1; false -> 0 end,
     NewS = case State#state.clamp of undefined -> NewS0; Cv -> Cv end,
@@ -142,34 +173,55 @@ handle_info(tick, State) ->
         end
     end, C, Sj),
     ok = gen_node:broadcast(self(), NewS),
+    Sc1 = State#state.sc + NewS,
     Sc = State#state.sample_count + 1,
     case Sc >= State#state.max_samples of
         true ->
             case State#state.update_weights of
                 true ->
+                    AvgS = Sc1 / State#state.max_samples,
+                    DeltaBi = State#state.r * (AvgS - State#state.bp),          %% δbi
+                    NewB = State#state.b + DeltaBi,                            %% b 走梯度步
+                    %% pi' = pi*(1+(1-pi)*δbi)；pi 初值为 0 时乘法形式无法自举，
+                    %% 故首批用实测 AvgS 播种，之后才乘性更新
+                    NewBp = case State#state.bp of
+                        0.0 -> AvgS;
+                        Bp0 -> Bp0 * (1.0 + (1.0 - Bp0) * DeltaBi)
+                    end,
+                    %% 概率更新（替代原 LambdaEff 线性化 EMA）：
+                    %%   pij' = pij*(1 + (1-pij)*δwij + 2*(1 - pij/pj)*δbi)
+                    %%   pi'  = pi *(1 + (1-pi)*δbi)
+                    %% 原精确 logistic 形式（保留参考）：
+                    %%   NP = 1 / (1 + (1/OldP - 1) * math:exp(-beta * (NW - OldW)))
                     {W2, P2} = maps:fold(fun(Pid, Cj, {Wacc, Pacc}) ->
                         PD = Cj / State#state.max_samples,
                         OldP = maps:get(Pid, Pacc, PD),
                         OldW = maps:get(Pid, Wacc, 0.0),
-                        NW = OldW + State#state.r * (PD - OldP),
-                        %% Exact: NP = 1 / (1 + (1/OldP - 1) * math:exp(-State#state.beta * (NW - OldW)))
-			%%NP = 1 / (1 + (1/OldP - 1) * math:exp(-State#state.beta * (NW - OldW))), 
-                        LambdaEff = OldP * (1.0 - OldP) * State#state.beta * State#state.r,
-                        NP = LambdaEff * PD + (1.0 - LambdaEff) * OldP,
+                        DeltaWij = State#state.r * (PD - OldP),                %% δwij
+                        NW = OldW + DeltaWij,
+                        %% pj 只来自邻居同步广播；缺失时回退 OldP，使偏置项为 0
+                        Pj = maps:get(Pid, State#state.pm, OldP),
+                        BiasTerm = case Pj > 0.0 of
+                            true -> 2.0 * (1.0 - OldP / Pj) * DeltaBi;
+                            false -> 0.0
+                        end,
+                        NP = OldP * (1.0 + (1.0 - OldP) * DeltaWij + BiasTerm),
                         {Wacc#{Pid => NW}, Pacc#{Pid => NP}}
                     end, {W, P}, C2),
+                    ok = gen_node:broadcast(self(), {sync_p, NewBp, P2}),
                     erlang:send_after(State#state.interval, self(), tick),
-                    {noreply, State#state{s = NewS, sj = Sj, w = W2, p = P2,
-                                          c = #{}, sample_count = 0}};
+                    {noreply, State#state{s = NewS, sj = Sj, w = W2, p = P2, pm = PM,
+                                          c = #{}, sample_count = 0,
+                                          b = NewB, bp = NewBp, sc = 0}};
                 false ->
                     erlang:send_after(State#state.interval, self(), tick),
-                    {noreply, State#state{s = NewS, sj = Sj, w = W, p = P,
-                                          c = #{}, sample_count = 0}}
+                    {noreply, State#state{s = NewS, sj = Sj, w = W, p = P, pm = PM,
+                                          c = #{}, sample_count = 0, sc = 0}}
             end;
         false ->
             erlang:send_after(State#state.interval, self(), tick),
-            {noreply, State#state{s = NewS, sj = Sj, w = W, p = P,
-                                  c = C2, sample_count = Sc}}
+            {noreply, State#state{s = NewS, sj = Sj, w = W, p = P, pm = PM,
+                                  c = C2, sample_count = Sc, sc = Sc1}}
     end;
 handle_info(_Info, State) ->
     {noreply, State}.

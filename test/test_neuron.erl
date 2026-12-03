@@ -186,10 +186,10 @@ handle_set_beta(Seed, Beta) when is_number(Beta) ->
 
 discover_topology() ->
     AllNodes = gen_node_monitor:get_nodes(),
-    Nodes = [{P, M} || {P, #{last_reply := {_, _, _}} = M} <- AllNodes],
-    NodeList = [#{id => pid_to_binary(P), props => #{s => S}}
-                || {P, #{last_reply := {S, _, _}}} <- Nodes],
-    LinkList = lists:flatmap(fun({P, #{peers := Ps, last_reply := {_, W, Pj}}}) ->
+    Nodes = [{P, M} || {P, #{last_reply := {_, _, _, _}} = M} <- AllNodes],
+    NodeList = [#{id => pid_to_binary(P), props => #{s => S, b => B}}
+                || {P, #{last_reply := {S, _, _, B}}} <- Nodes],
+    LinkList = lists:flatmap(fun({P, #{peers := Ps, last_reply := {_, W, Pj, _}}}) ->
         [#{from => pid_to_binary(P), to => pid_to_binary(Q),
            props => #{weight => maps:get(Q, W, 0), pj => maps:get(Q, Pj, 0)}}
          || Q <- Ps, Q =/= P]
@@ -206,10 +206,10 @@ save_network(FilePath) ->
     Pids = [P || {P, _} <- AllNodes],
     Idx = maps:from_list(lists:zip(Pids, lists:seq(0, length(Pids)-1))),
     Data = lists:map(fun(P) ->
-        {_S, W, Pj} = neuron:get_state(P),
+        {_S, W, Pj, B} = neuron:get_state(P),
         W1 = [{maps:get(Pid, Idx), V} || {Pid, V} <- maps:to_list(W)],
         P1 = [{maps:get(Pid, Idx), V} || {Pid, V} <- maps:to_list(Pj)],
-        #{idx => maps:get(P, Idx), w => W1, p => P1}
+        #{idx => maps:get(P, Idx), w => W1, p => P1, b => B}
     end, Pids),
     file:write_file(FilePath, term_to_binary(Data)),
     io:format("Saved ~p nodes to ~s~n", [length(Data), FilePath]).
@@ -220,10 +220,12 @@ load_network(FilePath) ->
     AllNodes = gen_node_monitor:get_nodes(),
     Pids = [P || {P, _} <- AllNodes],
     Idx = maps:from_list(lists:zip(lists:seq(0, length(Pids)-1), Pids)),
-    lists:foreach(fun(#{idx := I, w := W, p := P}) ->
+    lists:foreach(fun(Entry) ->
+        #{idx := I, w := W, p := P} = Entry,
         Pid = maps:get(I, Idx),
         [neuron:set_w(Pid, maps:get(J, Idx), V) || {J, V} <- W],
-        [neuron:set_p(Pid, maps:get(J, Idx), V) || {J, V} <- P]
+        [neuron:set_p(Pid, maps:get(J, Idx), V) || {J, V} <- P],
+        neuron:set_b(Pid, maps:get(b, Entry, 0.0))
     end, Data),
     io:format("Loaded ~p nodes from ~s~n", [length(Data), FilePath]).
 
