@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en" data-kantu="1"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <title>
+      showgraph
+    </title>
+  <head>
+    <style type="text/css">
+      html,
+      body,
+      #mynetwork {
+          margin: 0px;
+          padding: 0px;
+	  height: 100%;
+	  width: 100%;	  
+      }
+
+      #mynetwork {
+          left: 0px;
+          top: 0px;
+          bottom: 0px;
+          border-right: 1px solid lightgray;
+          background: white;
+      }
+
+
+      #controls {
+          position: absolute;
+          top: 10px;
+          right: 10px;
+          background: white;
+          padding: 10px;
+          border: 1px solid #ccc;
+          border-radius: 5px;
+          z-index: 100;
+      }
+
+      #title {
+          margin-bottom: 5em;
+      }
+      .connected {
+	  color: green;
+      }
+
+      .disconnected {
+	  color: lightgray;
+      }
+      .input-btn { margin: 2px; padding: 2px 8px; cursor: pointer; }
+      .input-btn.active { background: #4CAF50; color: white; font-weight: bold; }  
+    </style>
+    <script type="text/javascript" src="./js/vis-network.min.js"></script>
+  </head>
+
+  <body>
+    <div id="connection" class="disconnected">&#9679;</div>
+    <div id="show" style="text-align:center"></div>    
+    <div id="controls">
+      <label>β: <span id="beta-value">0.4</span></label>
+      <input type="range" id="beta-slider"
+             min="0.0" max="5.0" step="0.1" value="0.4"><br>
+      <button id="train-start">Start</button>
+      <button id="train-stop">Stop</button><br>
+      In1: <button id="in1-0" class="input-btn active">0</button>
+           <button id="in1-1" class="input-btn">1</button>
+      In2: <button id="in2-0" class="input-btn active">0</button>
+           <button id="in2-1" class="input-btn">1</button>
+    </div>
+    <div id="mynetwork"></div>
+    <script type="text/javascript">
+      var ws;
+      function getRelations() {
+	  ws.send(JSON.stringify({cmd: "get"}));
+      }
+      var container = document.getElementById("mynetwork");
+      var options = {};
+      var network= new vis.Network(container,{}, options);
+      var nodes = new vis.DataSet();
+      var edges = new vis.DataSet();
+      network.setData({nodes: nodes, edges: edges});
+
+      function enable_physics_once() {
+          network.setOptions({physics: {enabled: true}});
+          network.once("stabilized", function() {
+              network.setOptions({physics: {enabled: false}});
+          });
+      }
+
+      function update_nodes_from_data(dataJson) {
+          var positions = network.getPositions();
+          var existingIds = Object.keys(positions);
+          var currentIds = dataJson.nodes.map(function(n) { return n.id; });
+
+          if (currentIds.some(function(id) { return existingIds.indexOf(id) === -1; })) {
+              enable_physics_once();
+          }
+
+          dataJson.nodes.forEach(function(n){
+              var pos = positions[n.id] || {};
+              nodes.update({id: n.id,
+                  label: n.id + " S=" + n.props.s + " b=" + Number(n.props.b).toFixed(2),
+                  x: pos.x, y: pos.y,
+                  color: n.props && n.props.s === 1 ? "#FF6B6B" : "#D2E5FF"});
+          });
+
+          nodes.forEach(function(n) {
+              if (currentIds.indexOf(n.id) === -1) nodes.remove(n.id);
+          });
+      }
+
+      function update_edges_from_data(dataJson) {
+          var linkIds = {};
+          dataJson.links.forEach(function(l){
+              var id = l.from + "\u2192" + l.to;
+              linkIds[id] = true;
+              var label = l.props ? "W=" + Number(l.props.weight).toFixed(3) + " Pj=" + Number(l.props.pj).toFixed(3) : "";
+              edges.update({id: id, from: l.from, to: l.to, label: label, title: label});
+          });
+          edges.forEach(function(e) {
+              if (!linkIds[e.id]) edges.remove(e.id);
+          });
+      }
+
+      function handle_msg(dataJson) {
+	  var directed = dataJson.info && dataJson.info.includes("(directed)");
+	  network.setOptions({edges: {arrows: {to: {enabled: directed}}}});
+          update_nodes_from_data(dataJson);
+          update_edges_from_data(dataJson);
+	  document.getElementById("show").innerHTML = dataJson.info;
+      }
+      if ("WebSocket" in window) {
+	  ws = new WebSocket("ws://localhost:8081/ws");
+	  ws.onopen = function()
+	  {
+              var el = document.getElementById('connection');
+              el.classList.remove('disconnected');
+              el.classList.add('connected');
+              getRelations();
+	  };
+	  ws.onmessage = function (evt) {
+              var dataJson = JSON.parse(evt.data);
+              if (dataJson.nodes) handle_msg(dataJson);
+	  };
+
+	  ws.onclose = function ()
+          {
+              var el = document.getElementById('connection');
+              el.classList.remove('connected');
+              el.classList.add('disconnected');
+          }
+
+          document.getElementById('beta-slider').oninput = function() {
+              var beta = parseFloat(this.value);
+              document.getElementById('beta-value').textContent = beta.toFixed(1);
+              ws.send(JSON.stringify({cmd: "set_beta", value: beta}));
+          };
+          document.getElementById('train-start').onclick = function() {
+              ws.send(JSON.stringify({cmd: "start_training"}));
+          };
+          document.getElementById('train-stop').onclick = function() {
+              ws.send(JSON.stringify({cmd: "stop_training"}));
+          };
+          function setupInputBtn(prefix) {
+              [0, 1].forEach(function(v) {
+                  document.getElementById(prefix + v).onclick = function() {
+                      document.querySelectorAll('#' + prefix + '0, #' + prefix + '1').forEach(function(el) { el.classList.remove('active'); });
+                      this.classList.add('active');
+                      var in1 = document.getElementById('in1-0').classList.contains('active') ? 0 : 1;
+                      var in2 = document.getElementById('in2-0').classList.contains('active') ? 0 : 1;
+                      ws.send(JSON.stringify({cmd: "set_inputs", value: {in1: in1, in2: in2}}));
+                  };
+              });
+          }
+          setupInputBtn('in1-');
+          setupInputBtn('in2-');
+      }
+      else{
+          alert("Your browser does not support WebSocket!");
+      }      
+      setInterval(function(){
+          getRelations();
+      },1000);
+
+    </script>
+  
+
+</body></html>
